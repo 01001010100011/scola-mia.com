@@ -8,7 +8,21 @@ const CANONICAL_OUTPUT_DIR = path.join(ROOT, "articoli");
 const LEGACY_OUTPUT_DIR = path.join(ROOT, "article");
 const OG_IMAGE_OUTPUT_DIR = path.join(ROOT, "assets", "social", "article-og");
 const DEFAULT_IMAGE = "https://scola-mia.com/assets/social/og-home.png";
+const DEFAULT_OG_IMAGE = { url: DEFAULT_IMAGE, width: 1200, height: 630, type: "image/png" };
 const UUID_PREFIX_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}-/i;
+
+// WhatsApp scarta in silenzio le anteprime la cui og:image supera i 600KB
+// (limite documentato da Meta). Teniamo un margine e scaliamo qualità/larghezza
+// finché non rientriamo nel budget: senza questo controllo un articolo con una
+// foto pesante viene condiviso senza titolo né immagine.
+const OG_MAX_BYTES = 500 * 1024;
+const OG_RENDER_VARIANTS = [
+  { width: 1200, quality: 80 },
+  { width: 1200, quality: 70 },
+  { width: 1000, quality: 65 },
+  { width: 800, quality: 60 }
+];
+const SUPABASE_OBJECT_RE = /^(https?:\/\/[^/]+\/storage\/v1)\/object\/(public\/[^?]+)$/i;
 
 function escapeHtml(value) {
   return String(value || "")
@@ -125,39 +139,134 @@ async function prepareLegacyOutputDirectory() {
   }
 }
 
-async function mirrorArticleImageForOg({ sourceUrl, slug, domain }) {
-  const absoluteSource = toAbsoluteUrl(sourceUrl, domain);
-  if (!absoluteSource) return DEFAULT_IMAGE;
+function toSupabaseRenderUrl(absoluteUrl, { width, quality }) {
+  const match = SUPABASE_OBJECT_RE.exec(absoluteUrl);
+  if (!match) return "";
+  const [, base, objectPath] = match;
+  // Niente param "format": l'endpoint di rendering lo rifiuta con HTTP 400.
+  return `${base}/render/image/${objectPath}?width=${width}&quality=${quality}`;
+}
 
+async function fetchImageBuffer(url) {
+  const response = await fetch(url, {
+    headers: {
+      "user-agent": "scola-mia-share-generator/1.0"
+    }
+  });
+  if (!response.ok) throw new Error(`status ${response.status}`);
+
+  const contentType = response.headers.get("content-type") || "";
+  if (!contentType.toLowerCase().startsWith("image/")) throw new Error("not an image content-type");
+
+  const buffer = Buffer.from(await response.arrayBuffer());
+  if (!buffer.length) throw new Error("empty image");
+  return { buffer, contentType };
+}
+
+function readJpegDimensions(buffer) {
+  if (buffer.length < 4 || buffer[0] !== 0xff || buffer[1] !== 0xd8) return null;
+  let i = 2;
+  while (i + 9 < buffer.length) {
+    if (buffer[i] !== 0xff) {
+      i += 1;
+      continue;
+    }
+    const marker = buffer[i + 1];
+    const isSof = marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc;
+    if (isSof) {
+      const height = buffer.readUInt16BE(i + 5);
+      const width = buffer.readUInt16BE(i + 7);
+      return width > 0 && height > 0 ? { width, height } : null;
+    }
+    const hasNoPayload = marker === 0x01 || marker === 0xd8 || (marker >= 0xd0 && marker <= 0xd7);
+    if (hasNoPayload) {
+      i += 2;
+      continue;
+    }
+    const segmentLength = buffer.readUInt16BE(i + 2);
+    if (segmentLength < 2) return null;
+    i += 2 + segmentLength;
+  }
+  return null;
+}
+
+function readPngDimensions(buffer) {
+  const signature = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+  if (buffer.length < 24) return null;
+  if (signature.some((byte, index) => buffer[index] !== byte)) return null;
+  if (buffer.readUInt32BE(12) !== 0x49484452) return null;
+  return { width: buffer.readUInt32BE(16), height: buffer.readUInt32BE(20) };
+}
+
+function readImageDimensions(buffer, contentType) {
+  const type = String(contentType || "").toLowerCase();
   try {
-    const response = await fetch(absoluteSource, {
-      headers: {
-        "user-agent": "scola-mia-share-generator/1.0"
-      }
-    });
-    if (!response.ok) throw new Error(`status ${response.status}`);
-
-    const contentType = response.headers.get("content-type") || "";
-    if (!contentType.toLowerCase().startsWith("image/")) throw new Error("not an image content-type");
-
-    const buffer = Buffer.from(await response.arrayBuffer());
-    if (!buffer.length) throw new Error("empty image");
-
-    const ext = getExtFromContentType(contentType);
-    const filename = `${slug}.${ext}`;
-    await fs.writeFile(path.join(OG_IMAGE_OUTPUT_DIR, filename), buffer);
-    return `https://${domain}/assets/social/article-og/${filename}`;
-  } catch (error) {
-    console.warn(`OG image mirror failed for "${slug}", fallback to default:`, error.message || error);
-    return DEFAULT_IMAGE;
+    if (type.includes("image/png")) return readPngDimensions(buffer);
+    return readJpegDimensions(buffer);
+  } catch {
+    return null;
   }
 }
 
-function buildHeadMeta({ title, excerpt, imageUrl, canonicalUrl, shareUrl, robotsContent }) {
+async function mirrorArticleImageForOg({ sourceUrl, slug, domain }) {
+  const absoluteSource = toAbsoluteUrl(sourceUrl, domain);
+  if (!absoluteSource) return DEFAULT_OG_IMAGE;
+
+  // Prima le varianti ridimensionate (solo per immagini su Supabase Storage),
+  // poi l'originale come rete di sicurezza per le fonti esterne.
+  const candidates = OG_RENDER_VARIANTS.map((variant) => toSupabaseRenderUrl(absoluteSource, variant)).filter(Boolean);
+  candidates.push(absoluteSource);
+
+  let chosen = null;
+  for (const url of candidates) {
+    try {
+      const fetched = await fetchImageBuffer(url);
+      if (!chosen || fetched.buffer.length < chosen.buffer.length) chosen = { url, ...fetched };
+      if (fetched.buffer.length <= OG_MAX_BYTES) {
+        chosen = { url, ...fetched };
+        break;
+      }
+    } catch {
+      // variante non disponibile: proviamo la successiva
+    }
+  }
+
+  if (!chosen) {
+    console.warn(`OG image mirror failed for "${slug}", fallback to default`);
+    return DEFAULT_OG_IMAGE;
+  }
+
+  if (chosen.buffer.length > OG_MAX_BYTES) {
+    console.warn(
+      `OG image for "${slug}" is ${chosen.buffer.length} bytes: oltre il budget di ${OG_MAX_BYTES}, ` +
+        "l'anteprima WhatsApp potrebbe non comparire"
+    );
+  }
+
+  try {
+    const ext = getExtFromContentType(chosen.contentType);
+    const filename = `${slug}.${ext}`;
+    await fs.writeFile(path.join(OG_IMAGE_OUTPUT_DIR, filename), chosen.buffer);
+    const dimensions = readImageDimensions(chosen.buffer, chosen.contentType) || { width: 0, height: 0 };
+    return {
+      url: `https://${domain}/assets/social/article-og/${filename}`,
+      width: dimensions.width,
+      height: dimensions.height,
+      type: `image/${ext === "jpg" ? "jpeg" : ext}`
+    };
+  } catch (error) {
+    console.warn(`OG image write failed for "${slug}", fallback to default:`, error.message || error);
+    return DEFAULT_OG_IMAGE;
+  }
+}
+
+function buildHeadMeta({ title, excerpt, image, canonicalUrl, shareUrl, robotsContent }) {
   const safeTitle = escapeHtml(title || "Articolo");
   const hasDescription = Boolean(String(excerpt || "").trim());
   const safeDescription = hasDescription ? escapeHtml(excerpt) : "";
-  const safeImage = escapeHtml(imageUrl || DEFAULT_IMAGE);
+  const ogImage = image?.url ? image : DEFAULT_OG_IMAGE;
+  const safeImage = escapeHtml(ogImage.url);
+  const safeImageType = escapeHtml(ogImage.type || "");
   const safeCanonical = escapeHtml(canonicalUrl);
   const safeShareUrl = escapeHtml(shareUrl);
 
@@ -171,15 +280,20 @@ function buildHeadMeta({ title, excerpt, imageUrl, canonicalUrl, shareUrl, robot
     `<meta property="og:title" content="${safeTitle}" />`,
     hasDescription ? `<meta property="og:description" content="${safeDescription}" />` : "",
     `<meta property="og:image" content="${safeImage}" />`,
+    ogImage.width ? `<meta property="og:image:width" content="${ogImage.width}" />` : "",
+    ogImage.height ? `<meta property="og:image:height" content="${ogImage.height}" />` : "",
+    safeImageType ? `<meta property="og:image:type" content="${safeImageType}" />` : "",
+    `<meta property="og:image:alt" content="${safeTitle}" />`,
     `<meta name="twitter:card" content="summary_large_image" />`,
     `<meta name="twitter:title" content="${safeTitle}" />`,
     hasDescription ? `<meta name="twitter:description" content="${safeDescription}" />` : "",
-    `<meta name="twitter:image" content="${safeImage}" />`
+    `<meta name="twitter:image" content="${safeImage}" />`,
+    `<meta name="twitter:image:alt" content="${safeTitle}" />`
   ].filter(Boolean).join("\n  ");
 }
 
-function buildCanonicalArticleHtml(template, { title, excerpt, imageUrl, canonicalUrl, shareUrl, slug, robotsContent }) {
-  const metaBlock = buildHeadMeta({ title, excerpt, imageUrl, canonicalUrl, shareUrl, robotsContent });
+function buildCanonicalArticleHtml(template, { title, excerpt, image, canonicalUrl, shareUrl, slug, robotsContent }) {
+  const metaBlock = buildHeadMeta({ title, excerpt, image, canonicalUrl, shareUrl, robotsContent });
   let html = template;
   html = html.replace(/\s*<meta name="robots" content="noindex, follow" \/>\s*/i, "\n  ");
   html = html.replace(/\s*<link rel="canonical" href="[^"]+" \/>\s*/i, "\n  ");
@@ -189,13 +303,13 @@ function buildCanonicalArticleHtml(template, { title, excerpt, imageUrl, canonic
   return html;
 }
 
-function buildRedirectHtml({ title, excerpt, imageUrl, canonicalUrl, redirectUrl, robotsContent, domain }) {
+function buildRedirectHtml({ title, excerpt, image, canonicalUrl, redirectUrl, robotsContent, domain }) {
   const safeTitle = escapeHtml(title || "Articolo");
   const safeRedirect = escapeHtml(redirectUrl);
   const metaBlock = buildHeadMeta({
     title,
     excerpt,
-    imageUrl,
+    image,
     canonicalUrl,
     shareUrl: canonicalUrl,
     robotsContent
@@ -234,7 +348,7 @@ function buildRedirectHtml({ title, excerpt, imageUrl, canonicalUrl, redirectUrl
 `;
 }
 
-async function writeLegacyUuidRedirect({ article, slug, canonicalUrl, imageUrl, domain }) {
+async function writeLegacyUuidRedirect({ article, slug, canonicalUrl, image, domain }) {
   const legacyFolderName = `${article.id}-${slug}`;
   const folderPath = path.join(CANONICAL_OUTPUT_DIR, legacyFolderName);
   await fs.mkdir(folderPath, { recursive: true });
@@ -243,7 +357,7 @@ async function writeLegacyUuidRedirect({ article, slug, canonicalUrl, imageUrl, 
     buildRedirectHtml({
       title: article.title,
       excerpt: article.excerpt,
-      imageUrl,
+      image,
       canonicalUrl,
       redirectUrl: canonicalUrl.replace(`https://${domain}`, ""),
       robotsContent: "noindex, follow",
@@ -260,7 +374,7 @@ async function writeArticlesRootRedirect(domain) {
     buildRedirectHtml({
       title: "Articoli",
       excerpt: "Archivio articoli di Scola-Mia.com.",
-      imageUrl: DEFAULT_IMAGE,
+      image: DEFAULT_OG_IMAGE,
       canonicalUrl: `https://${domain}/archivio/`,
       redirectUrl: "/archivio/",
       robotsContent: "noindex, follow",
@@ -289,8 +403,7 @@ async function main() {
   for (const article of articles) {
     const slug = slugFor(article);
     const canonicalUrl = `https://${domain}/articoli/${slug}/`;
-    const legacyUrl = `https://${domain}/article/${slug}/`;
-    const imageUrl = await mirrorArticleImageForOg({ sourceUrl: article.image_url, slug, domain });
+    const image = await mirrorArticleImageForOg({ sourceUrl: article.image_url, slug, domain });
     const robotsContent = isNoindexSlug(slug) ? "noindex, follow" : "index, follow";
 
     const canonicalFolder = path.join(CANONICAL_OUTPUT_DIR, slug);
@@ -300,7 +413,7 @@ async function main() {
       buildCanonicalArticleHtml(articleTemplate, {
         title: article.title,
         excerpt: article.excerpt,
-        imageUrl,
+        image,
         canonicalUrl,
         shareUrl: canonicalUrl,
         slug,
@@ -316,7 +429,7 @@ async function main() {
       buildRedirectHtml({
         title: article.title,
         excerpt: article.excerpt,
-        imageUrl,
+        image,
         canonicalUrl,
         redirectUrl: `/articoli/${encodeURIComponent(slug)}/`,
         robotsContent: "noindex, follow",
@@ -325,7 +438,7 @@ async function main() {
       "utf8"
     );
 
-    await writeLegacyUuidRedirect({ article, slug, canonicalUrl, imageUrl, domain });
+    await writeLegacyUuidRedirect({ article, slug, canonicalUrl, image, domain });
   }
 
   console.log(`Article pages generated: ${articles.length}`);
